@@ -9,6 +9,10 @@ if [ -f /tmp/ip.txt ]; then
     prev_ip=$(cat /tmp/ip.txt)
 fi
 ip=$(dig +short myip.opendns.com @resolver1.opendns.com)
+if ! [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  # Lookup failed (network down, resolver error); try again next run.
+  exit 0
+fi
 if [ "$ip" != "$prev_ip" -o $(date +%H) -eq 22 ]; then
   for h in $(echo ${ZONEEDIT_HOSTS} | sed -e 's/,/ /g'); do
     echo update $h to $ip
