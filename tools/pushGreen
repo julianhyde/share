@@ -38,7 +38,20 @@ remote=origin
 remote_branch=main
 poll_seconds=30
 quiet_seconds=300
+tick_seconds=15
 ci_timeout_seconds=1800
+
+# Progress marks are decoration, so they are written only to a terminal.
+marks=
+if [ -t 1 ]; then
+  marks=1
+fi
+
+# Whether the current wait has announced itself, whether a line of
+# progress marks is open, and how many are on it.
+announced=
+ticking=
+ticks=0
 
 usage() {
   cat <<'END'
@@ -62,7 +75,10 @@ Options:
   -h, --help             print this message and exit
 
 Before the first push it waits for any CI already running on the remote
-branch's tip, so that two jobs never run at once.
+branch's tip, so that two jobs never run at once. While waiting, and
+after each push, it writes a mark to the terminal every 15 seconds,
+every fourth a space, so that the marks group into one "... " per
+minute.
 
 Nothing here force-pushes: the remote branch must be an ancestor of
 BRANCH. Each run re-reads it and pushes only the commits it does not yet
@@ -215,6 +231,7 @@ if [ -z "$commits" ]; then
   exit 0
 fi
 total_commits=$(echo "$commits" | wc -l | tr -d ' ')
+run_began=$SECONDS
 
 # Remark if CI is already busy. Runs in flight -- on a branch, or from
 # an earlier push to main -- compete for the same runners, so the first
@@ -236,6 +253,93 @@ if [ -n "$busy" ]; then
        "the first push may queue"
   echo "$busy" | sed 's/^/        /'
 fi
+
+# "1 minute", but "2 minutes".
+qty() {
+  if [ "$1" = 1 ]; then
+    echo "$1 $2"
+  else
+    echo "$1 ${2}s"
+  fi
+}
+
+# Renders a number of seconds as e.g. "20 seconds", "3 minutes, 20
+# seconds", "1 hour, 3 minutes, 20 seconds". Units that are zero are
+# omitted, except that a zero duration is "0 seconds".
+fmt_duration() {
+  local total=$1 h m s out=
+  h=$((total / 3600))
+  m=$((total % 3600 / 60))
+  s=$((total % 60))
+  if [ "$h" -gt 0 ]; then
+    out=$(qty "$h" hour)
+  fi
+  if [ "$m" -gt 0 ]; then
+    out="${out:+$out, }$(qty "$m" minute)"
+  fi
+  if [ "$s" -gt 0 ] || [ -z "$out" ]; then
+    out="${out:+$out, }$(qty "$s" second)"
+  fi
+  echo "$out"
+}
+
+# The wall-clock time, for lines that say when something happened.
+now() {
+  date '+%Y-%m-%d %H:%M:%S'
+}
+
+# Announces a wait with the given message. Marks are appended to that
+# line, so keep the message short; say which commit is being waited on
+# in a heading line above.
+begin_ticks() {
+  if [ -n "$marks" ]; then
+    printf '%s ' "$*"
+    ticking=1
+  else
+    echo "$*"
+  fi
+  announced=1
+  ticks=0
+}
+
+# Writes one progress mark: a ".", but a " " for every fourth, so that
+# the marks group into one "... " per minute.
+tick() {
+  if [ -z "$marks" ]; then
+    return 0
+  fi
+  ticks=$((ticks + 1))
+  if [ $((ticks % 4)) = 0 ]; then
+    printf ' '
+  else
+    printf '.'
+  fi
+}
+
+# Ends the wait, closing the line of marks if one is open. Call before
+# writing anything else, including to stderr.
+end_ticks() {
+  if [ -n "$ticking" ]; then
+    echo
+    ticking=
+  fi
+  announced=
+}
+
+# Sleeps until the next poll is due, writing a mark every tick_seconds,
+# so that the gap between polls does not look like a hang.
+tick_sleep() {
+  local slept=0 chunk
+  while [ "$slept" -lt "$poll_seconds" ]; do
+    chunk=$tick_seconds
+    if [ $((poll_seconds - slept)) -lt "$chunk" ]; then
+      chunk=$((poll_seconds - slept))
+    fi
+    sleep "$chunk"
+    slept=$((slept + chunk))
+    tick
+  done
+}
 
 # ci_state SHA -> "none" | "pending" | "success" | "failure".
 # "none" means no check run exists for the commit at all, which for a
@@ -279,7 +383,7 @@ see_runs() {
 # on top of it: two commits building at once compete for runners, and a
 # failure on the tip is one this run would otherwise bury.
 wait_for_tip() {
-  local short state deadline
+  local short state deadline began
   short=$(git rev-parse --short "$base")
   state=$(ci_state "$base")
   case $state in
@@ -287,7 +391,10 @@ wait_for_tip() {
       echo "note: no CI run for $remote/$remote_branch ($short); not waiting"
       return 0
       ;;
-    success) return 0 ;;
+    success)
+      echo "CI on $remote/$remote_branch ($short) is green; not waiting"
+      return 0
+      ;;
     failure)
       echo "error: CI failed on $remote/$remote_branch ($short)" >&2
       echo "       fix that before pushing on top of it" >&2
@@ -295,24 +402,31 @@ wait_for_tip() {
       exit 1
       ;;
   esac
-  echo "waiting for CI on $remote/$remote_branch ($short) to finish"
+  began=$SECONDS
+  echo "== CI already running on $remote/$remote_branch ($short)"
+  begin_ticks "   waiting for CI since $(now)"
   deadline=$((SECONDS + ci_timeout_seconds))
   while :; do
-    sleep "$poll_seconds"
+    tick_sleep
     state=$(ci_state "$base")
     case $state in
       success)
-        echo "   CI green; starting"
+        end_ticks
+        echo "   CI green ($(fmt_duration $((SECONDS - began))))" \
+             "at $(now); starting"
         return 0
         ;;
       failure)
-        echo "error: CI failed on $remote/$remote_branch ($short)" >&2
+        end_ticks
+        echo "error: CI failed on $remote/$remote_branch ($short)" \
+             "($(fmt_duration $((SECONDS - began)))) at $(now)" >&2
         exit 1
         ;;
       *)
         if [ "$SECONDS" -ge "$deadline" ]; then
+          end_ticks
           echo "error: CI still running on $short after" \
-               "${ci_timeout_seconds}s" >&2
+               "$(fmt_duration $((SECONDS - began)))" >&2
           exit 1
         fi
         ;;
@@ -330,38 +444,50 @@ for sha in $commits; do
   echo "== [$n/$total_commits] pushing $short  $subject"
   git push --quiet "$remote" "$sha:refs/heads/$remote_branch"
 
-  pushed=$SECONDS
+  began=$SECONDS
   deadline=$((SECONDS + ci_timeout_seconds))
   noted=
   while :; do
     state=$(ci_state "$sha")
     case $state in
       success)
-        echo "   CI green"
+        end_ticks
+        echo "   CI green ($(fmt_duration $((SECONDS - began)))) at $(now)"
         break
         ;;
       failure)
-        echo "error: CI failed on $short  $subject" >&2
+        end_ticks
+        echo "error: CI failed on $short  $subject" \
+             "($(fmt_duration $((SECONDS - began)))) at $(now)" >&2
         see_runs "$sha"
         exit 1
         ;;
       none|pending)
         # CI that never starts looks like a hang, so say so, once.
         if [ "$state" = none ] && [ -z "$noted" ] \
-           && [ $((SECONDS - pushed)) -ge "$quiet_seconds" ]; then
+           && [ $((SECONDS - began)) -ge "$quiet_seconds" ]; then
+          end_ticks
           echo "   note: no CI run on $short after ${quiet_seconds}s" \
-               "(looked in: $ci_repos); still waiting"
+               "(looked in: $ci_repos)"
+          begin_ticks "   still waiting"
           noted=1
         fi
+        # CI takes minutes; open a line of marks, so that the silence
+        # between polls does not look like a hang.
+        if [ -z "$announced" ]; then
+          begin_ticks "   waiting for CI since $(now)"
+        fi
         if [ "$SECONDS" -ge "$deadline" ]; then
-          echo "error: CI still pending on $short" \
-               "after ${ci_timeout_seconds}s" >&2
+          end_ticks
+          echo "error: CI still pending on $short after" \
+               "$(fmt_duration $((SECONDS - began)))" >&2
           exit 1
         fi
-        sleep "$poll_seconds"
+        tick_sleep
         ;;
     esac
   done
 done
 
-echo "all $total_commits commits pushed, CI green on each"
+echo "all $total_commits commits pushed, CI green on each" \
+     "($(fmt_duration $((SECONDS - run_began)))) at $(now)"
